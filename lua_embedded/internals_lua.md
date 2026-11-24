@@ -43,7 +43,20 @@
 * Standard libraries
 
 * "keymap" module
-  It executes in two ways. It executes entirely during power-up, i.e. when loading the module. And...
+  `class.lua`, `effect.lua`, `lamp.lua`, a selected keymap script, and `export.lua`
+  execute in that order in a shared `_ENV`. Loading constructs the layout, effects,
+  and lamps. `export.lua` returns key-event and lamp-state handlers for runtime use.
+  It removes global classes' constructors and initializers, and removes class names
+  unless they own `c_*` state. Instances and parent metatables retain inherited
+  methods without requiring global bindings for every class.
+
+* Lua timers
+  `Timer(owner, on_timeout)` captures the owner and handler in a callback closure.
+  Callbacks receive the owner, plus elapsed milliseconds for repeating timers; return
+  values pass through to the native timer. An active native timer holds a registry
+  reference to the callback, retaining the owner and its composed timer. Stopping the
+  timer or completing a one-shot releases that reference. Repeating timers must be
+  stopped explicitly when their owner no longer needs them.
 
 #### Reducing binary size
 
@@ -249,3 +262,18 @@ main <-- repl
 deactivate repl
 
 @enduml
+
+## Decisions
+
+* Lua classes use single inheritance through table-valued `__index` links, avoiding
+  a Lua parent-search function on inherited member lookups. `Deferrable` extends
+  `Base`; `TapHold` and `TapDance` extend `Deferrable`; `TapSeq` extends `TapDance`.
+  An inherited initializer runs automatically unless overridden; an override calls
+  its parent explicitly when parent state is needed.
+* Timer users own `m_timer` instead of inheriting from `Timer`, keeping keymap,
+  effect, and lamp inheritance independent of scheduling. Binding
+  `Timer(self, self.on_timeout)` centralizes callback creation and captures the method
+  selected at initialization, including subclass overrides.
+* `TapDance` owns `_press()`/`_release()` dispatch and the existing `on_proxy_*`
+  lifecycle methods. Subclasses customize `on_press()`/`on_finish()`/`on_release()`;
+  a separate proxy superclass is unnecessary.

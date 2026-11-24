@@ -15,45 +15,34 @@ package.loaded[...] = true  -- Vararg (...) here receives a single argument, "ke
 
 -------- Configuration
 -- TAPPING_TERM_MS defines the maximum interval between press and release for a key input
--- to be recognized as a tap. Used as the default tapping_term_ms value in TapHold and
--- TapSeq classes.
+-- to be recognized as a tap. TapHold defaults to this value; TapDance and TapSeq
+-- default to 2 ms less so an outer dance finishes before a nested TapHold.
 TAPPING_TERM_MS = 200
 
 
 
--------- Lightweight class implementation with multiple inheritance
-function Class(...)
-    local parents = {...}
-    -- A class is a table used as the metatable for its instances.
-    -- Multiple inheritance is implemented by customizing the __index metamethod to
-    -- search parent classes.
-    local cls = setmetatable({}, {  -- metatable for the class itself, not its instances.
+-------- Lightweight class implementation with single inheritance
+function Class(parent)
+    -- Instances look up methods in their class; classes look up inherited members in
+    -- their single parent.
+    local cls = setmetatable({}, {
         -- Setup inheritance through __index.
-        __index = function(_, key)
-            for _, parent in ipairs(parents) do
-                local val = parent[key]
-                if val then return val end
-            end
-            -- Return nothing if not found.
-        end,
+        __index = parent,
 
-        -- Make the class callable to act as a constructor.
+        -- Use the nearest init() in the inheritance chain. An overriding initializer
+        -- must explicitly call its parent's init() when parent state is needed.
         __call = function(self, ...)
-            -- Create a new instance (`obj`) and set its metatable to the class (`self`).
             local obj = setmetatable({}, self)
-            -- If the class (`self`) defines its own init(), call it from the new object.
-            -- Note: Child classes must explicitly call parent init() if needed.
-            if rawget(self, "init") then
-                obj:init(...)
+            local init = self.init
+            if init then
+                init(obj, ...)
             end
             return obj
         end
     })
-
-    -- Allow instances to access methods defined in the class table.
     cls.__index = cls
 
-    -- Note: Custom metamethods can be defined per class.
+    -- Custom metamethods must be defined on each class that uses them.
     -- Example: A = Class(); function A:__eq(other) ... end
     return cls
 end
@@ -171,33 +160,6 @@ function OneShot:on_press()
     self.m_map:_release()
 end
 
--------- Proxy
--- If a keymap is based on Proxy(), the methods on_proxy_press/release() are called
--- instead of on_press/release(). This allows proxy methods to add additional logic on
--- top of the base methods.
-Proxy = Class(Base)
-
-function Proxy:init()
-    Base.init(self)
-end
-
-function Proxy:on_proxy_press() end
-function Proxy:on_proxy_release() end
-
-function Proxy:_press()
-    self.m_press_count = self.m_press_count + 1
-    if self.m_press_count == 1 then
-        self:on_proxy_press()
-    end
-end
-
-function Proxy:_release()
-    self.m_press_count = self.m_press_count - 1
-    if self.m_press_count == 0 then
-        self:on_proxy_release()
-    end
-end
-
 -------- Predicate
 -- Predicate(pred) calls pred() when Predicate:is_pressed() is invoked.
 Predicate = Class()
@@ -265,7 +227,7 @@ function Without:on_release()
     self.m_modifier:_press()
 end
 
--------- Defer
+-------- Deferrable
 -- [Defer mode]
 -- When active, defer mode causes all key events, except those targeting the "deferrer"
 -- (the keymap that started defer mode), to be deferred instead of processed immediately.
@@ -274,15 +236,13 @@ end
 -- defer mode to trigger a normal SPACE key when SPACE is tapped, or RSHFT when SPACE is
 -- held.
 --
--- Internally, during defer mode, if an event targets the deferrer, it is processed
--- immediately by invoking the deferrer's on_press/release() methods. Events targeting
--- other slots are queued and do not trigger their usual on_press/release() handlers.
--- Instead, they are redirected to the deferrer by invoking the deferrer's
--- on_other_press/release() methods. This effectively routes all key events to the
--- deferrer while defer mode is active.
+-- During defer mode, events for the deferrer's slot are dispatched immediately through
+-- that slot's keymap _press()/_release(), including any wrappers around the deferrer.
+-- Events for other slots notify the chain through on_other_press()/on_other_release()
+-- and remain queued unless a handler returns a truthy value to dispatch them immediately.
 --
 -- When defer mode ends, all queued events are revisited as if they have just arrived.
--- Each event then triggers its usual on_press/release() handler.
+-- Each event is dispatched through its slot's keymap _press()/_release().
 --
 -- [Multiple deferrers]
 -- If the deferrer keymap is defined with nested keymaps, those nested keymaps can also
@@ -291,7 +251,7 @@ end
 -- from the outermost keymap (known as the "defer owner" or simply "deferrer"). Defer
 -- mode remains active until all deferrers in the chain have stopped defer mode.
 --
--- Note: All keymaps in a chain share a single slot (Defer.c_slot_index), fixed to the
+-- Note: All keymaps in a chain share a single slot (Deferrable.c_slot_index), fixed to the
 -- slot of the outermost deferrer. A nested deferrer extends the chain via start_defer(),
 -- which reads Base.c_current_slot_index, so that value must equal the chain's slot
 -- whenever a nested deferrer starts. See TapHold:help_decide() for how this is upheld
@@ -301,37 +261,39 @@ end
 -- deferrer's on_other_press/release() is invoked in order from outermost to innermost.
 --
 -- When a deferrer exits defer mode by calling stop_defer(), it is removed from the
--- deferrer chain and stops receiving deferred events. Once all deferrers have exited,
--- queued events are processed normally via their usual on_press()/release() methods.
+-- deferrer chain. An in-progress notification still uses its original chain snapshot;
+-- later events no longer notify the removed deferrer. Once the chain is empty, queued
+-- events are dispatched normally through their slot keymaps.
 
-Defer = Class()
+Deferrable = Class(Base)
 
--- Class variables shared with all instances
-Defer.c_owner = false    -- Defer owner is the head of the deferrer chain.
-Defer.c_slot_index = 0   -- Key slot index (common to all deferrers)
-Defer.remove_last = fw.defer_remove_last  -- Defer.remove_last(): void
+-- Shared chain state belongs to Deferrable, including when accessed by subclasses.
+Deferrable.c_owner = false    -- Defer owner is the head of the deferrer chain.
+Deferrable.c_slot_index = 0   -- Key slot index (common to all deferrers)
+Deferrable.remove_last = fw.defer_remove_last  -- Deferrable.remove_last(): void
 
-function Defer:init()
+function Deferrable:init()
+    Base.init(self)
     self.m_next = false  -- Link to the next deferrer
 end
 
-function Defer:on_other_press() end
-function Defer:on_other_release() end
+function Deferrable:on_other_press() end
+function Deferrable:on_other_release() end
 
-function Defer:start_defer()  -- Start defer mode.
+function Deferrable:start_defer()  -- Start defer mode.
     fw.log("Map: start defer")
     self.m_next = false
 
-    if not Defer.c_owner then
-        Defer.c_owner = self
-        Defer.c_slot_index = Base.c_current_slot_index
+    if not Deferrable.c_owner then
+        Deferrable.c_owner = self
+        Deferrable.c_slot_index = Base.c_current_slot_index
         fw.defer_start()
         return
     end
 
-    assert( Defer.c_slot_index == Base.c_current_slot_index,
+    assert( Deferrable.c_slot_index == Base.c_current_slot_index,
         "defer not stopped correctly?" )
-    local deferrer = Defer.c_owner
+    local deferrer = Deferrable.c_owner
     while deferrer.m_next do
         deferrer = deferrer.m_next
     end
@@ -339,15 +301,15 @@ function Defer:start_defer()  -- Start defer mode.
 end
 
 -- Any deferrer in the chain can stop defer mode, in any sequence.
-function Defer:stop_defer()  -- Stop defer mode.
+function Deferrable:stop_defer()  -- Stop defer mode.
     fw.log("Map: stop defer")
-    local deferrer = Defer.c_owner
+    local deferrer = Deferrable.c_owner
 
     if deferrer == self then
-        Defer.c_owner = self.m_next
+        Deferrable.c_owner = self.m_next
         self.m_next = false
-        if not Defer.c_owner then
-            Defer.c_slot_index = 0
+        if not Deferrable.c_owner then
+            Deferrable.c_slot_index = 0
             fw.defer_stop()
         end
         return
@@ -365,8 +327,8 @@ function Defer:stop_defer()  -- Stop defer mode.
     assert( nil, "deferrer not found" )
 end
 
-function Defer:_other_event(is_press)
-    local deferrer = Defer.c_owner
+function Deferrable:_other_event(is_press)
+    local deferrer = Deferrable.c_owner
     assert( deferrer )
 
     -- Snapshot the chain before the chain traversing below. This ensures that any
@@ -396,23 +358,19 @@ function Defer:_other_event(is_press)
 end
 
 -------- Timer
--- Timer() creates a timer instance that can operate in either one-shot or repeated mode.
+-- Timer(owner, on_timeout) binds the given handler to its owner at initialization.
+-- The handler function is captured once; replacing owner.on_timeout does not rebind it.
+-- A one-shot handler receives only the owner; its return value is ignored.
+-- A repeating handler also receives elapsed milliseconds since the epoch; a truthy
+-- return value resets the epoch to the current time when the timer restarts.
 Timer = Class()
 
-function Timer:init()
+function Timer:init(owner, on_timeout)
+    assert( type(on_timeout) == "function", "on_timeout not a function" )
     -- m_ctimer holds a userdata instance of the internal C++ class `_timer_t`.
     self.m_ctimer = fw.timer_create()
-    -- Closure used as the timer callback; captures `self` for invoking on_timeout().
-    self.m_callback = function(time_now) return self:on_timeout(time_now) end
+    self.m_callback = function(...) return on_timeout(owner, ...) end
 end
-
--- Callback that is invoked on timer expiration.
---  - For one-shot timers: `on_timeout()` is called once when the timer expires. It
---    receives no arguments, and its return value is ignored.
---  - For repeated timers: `on_timeout()` is called periodically at each expiration. It
---    receives the elapsed time since the epoch as an argument. If it returns a non-nil
---    value, the epoch is reset to the current time when the timer is restarted.
-function Timer:on_timeout() end
 
 -- Start or restart the timer, setting its epoch to the current time. If `repeated` is
 -- true, the timer will automatically restart after each expiration. Returns 0 as the
@@ -467,12 +425,11 @@ QuickRelease    = 0x10
 HoldIsTap       = 0x20
 -- When the hold behavior is triggered, key2 is tapped as OneShot instead of being held.
 
-TapHold = Class(Base, Defer, Timer)
+TapHold = Class(Deferrable)
 
 function TapHold:init(map_tap, map_hold, flavor, tapping_term_ms)
-    Base.init(self)
-    Defer.init(self)
-    Timer.init(self)
+    Deferrable.init(self)
+    self.m_timer = Timer(self, self.on_timeout)
 
     self.m_map_tap = self.to_keymap(map_tap)
     self.m_flavor = flavor or 0
@@ -487,7 +444,7 @@ function TapHold:init(map_tap, map_hold, flavor, tapping_term_ms)
 end
 
 function TapHold:help_decide(map_to_choose)
-    self:stop_timer()
+    self.m_timer:stop_timer()
     self:stop_defer()
     -- If map_to_choose is itself a deferrer, its on_press() -> start_defer() reads
     -- Base.c_current_slot_index to establish/extend the chain, so point it at our own
@@ -515,7 +472,7 @@ function TapHold:on_press()
     self.m_my_slot = Base.c_current_slot_index
     fw.log("TapHold [%d] on_press()", self.m_my_slot)
     assert( self.m_map_chosen == false )
-    self:start_timer(self.m_tapping_term_ms)
+    self.m_timer:start_timer(self.m_tapping_term_ms)
     self:start_defer()
 end
 
@@ -523,7 +480,7 @@ function TapHold:on_release()
     fw.log("TapHold [%d] on_release()", self.m_my_slot)
     if not self.m_map_chosen then
         -- Note: During defer mode, on_release() - rather than on_other_release() - is
-        -- called on the deferrer (Defer.c_owner). In this case, the deferrer's
+        -- called on the deferrer (Deferrable.c_owner). In this case, the deferrer's
         -- on_release() may be invoked *before* any deferred events are processed,
         -- potentially disrupting the original event order - e.g. the deferrer's release
         -- occurring before other presses.
@@ -590,7 +547,8 @@ end
 --  • on_finish() is invoked when the tap dance finishes:
 --      - either after tapping_term_ms has elapsed since the last press,
 --      - or when any other key is pressed within tapping_term_ms.
---    Then on_release() is called immediately after.
+--    If the key is already released, on_release() follows immediately; otherwise it
+--    waits until the key is released.
 --  • Alternatively, calling finish() manually (e.g. from on_press()) finishes the tap
 --    dance. In this case, on_finish() is skipped and on_release() will be called later
 --    when the TapDance key is physically released.
@@ -599,16 +557,11 @@ end
 --  • Typical call sequence:
 --    on_press(), on_press(), ..., [on_finish()], on_release().
 --  • Use self.m_step in on_press/finish/release() to get the current tap count.
-TapDance = Class(Proxy, Defer, Timer)
+TapDance = Class(Deferrable)
 
 function TapDance:init(tapping_term_ms)
-    Proxy.init(self)
-    Defer.init(self)
-    -- (TAPPING_TERM_MS - 2) is used here instead of TAPPING_TERM_MS. Although
-    -- TAPPING_TERM_MS works fine when nesting TapHold inside TapSeq - since TapSeq's
-    -- timer starts earlier and expires first - slightly reducing TapSeq's timeout helps
-    -- prevent spurious timer expirations.
-    Timer.init(self)
+    Deferrable.init(self)
+    self.m_timer = Timer(self, self.on_timeout)
 
     -- m_step is incremented just before each on_press() call, and reset to 0 after
     -- on_release().
@@ -616,8 +569,25 @@ function TapDance:init(tapping_term_ms)
     -- Although m_step = 0 could signify the dance has finished, we use a separate flag
     -- so that on_release() can still access m_step during its execution.
     self.m_is_finished = true
+    -- Finish the outer dance before a nested TapHold reaches its default hold timeout.
     self.m_tapping_term_ms = tapping_term_ms or (TAPPING_TERM_MS - 2)
     self.m_my_slot = 0  -- This keymap's own slot, recorded in on_proxy_press().
+end
+
+-- Preserve Base's shared press count while routing transitions through the dance
+-- handlers. Subclasses such as TapSeq customize on_press()/on_release() instead.
+function TapDance:_press()
+    self.m_press_count = self.m_press_count + 1
+    if self.m_press_count == 1 then
+        self:on_proxy_press()
+    end
+end
+
+function TapDance:_release()
+    self.m_press_count = self.m_press_count - 1
+    if self.m_press_count == 0 then
+        self:on_proxy_release()
+    end
 end
 
 -- Todo: Would it be better to add a parameter to on_finish() to indicate whether
@@ -628,7 +598,7 @@ function TapDance:on_finish() end
 function TapDance:finish()
     fw.log("TapDance [%d] finish()", self.m_my_slot)
     -- Will skip calling on_finish().
-    self:stop_timer()
+    self.m_timer:stop_timer()
     self:stop_defer()
     self.m_is_finished = true
 end
@@ -643,7 +613,7 @@ function TapDance:on_proxy_press()
         self:start_defer()
     end
 
-    self:start_timer(self.m_tapping_term_ms)  -- (Re)start the timer.
+    self.m_timer:start_timer(self.m_tapping_term_ms)  -- (Re)start the timer.
     self:on_press()
 end
 
@@ -670,7 +640,7 @@ function TapDance:on_timeout()
 end
 
 function TapDance:on_other_press()
-    self:stop_timer()
+    self.m_timer:stop_timer()
     self:on_timeout()
 end
 

@@ -16,7 +16,9 @@ end
 Base.to_keymap = nil
 
 -- Class constructors and .init() methods aren't needed after loading finishes. Keep
--- global bindings only for classes with class (static) variables (c_* members).
+-- global bindings only for classes with their own static variables (c_* members).
+-- Instance and parent metatables retain the classes and inherited methods they need;
+-- inherited c_* members do not require another global binding for the subclass.
 for name, class in pairs(_ENV) do
     if type(class) == "table" and rawget(class, "__index") == class then
         rawset(class, "init", nil)
@@ -43,22 +45,22 @@ local function handle_key_event(slot_index, is_press)
     Base.c_current_slot_index = slot_index
     local press_or_release = is_press and "press" or "release"
 
-    local deferrer = Defer.c_owner
+    local deferrer = Deferrable.c_owner
     if deferrer then
         -- In defer mode, if the event targets the deferrer, execute it immediately.
-        if slot_index == Defer.c_slot_index then
+        if slot_index == Deferrable.c_slot_index then
             fw.log("Map: [%d] handle deferrer %s", slot_index, press_or_release)
 
         -- In defer mode, if the event targets a slot other than the deferrer's, notify
         -- the deferrer first.
         else
             fw.log("Map: [%d] handle other %s @[%d]",
-                Defer.c_slot_index, press_or_release, slot_index)
+                Deferrable.c_slot_index, press_or_release, slot_index)
             if not deferrer:_other_event(is_press) then
                 return
             end
 
-            -- If the deferrer has opted not to defer this event by returning a non-nil,
+            -- If the deferrer has opted not to defer this event by returning a truthy value,
             -- execute it immediately.
             fw.log("Map: [%d] execute immediate %s", slot_index, press_or_release)
         end
@@ -88,7 +90,7 @@ local function handle_key_event(slot_index, is_press)
     -- Note: This deferred event (just peeked) should have .slot_index equal to the
     -- current slot_index. See the while-loop in main_thread.
     if deferrer then
-        Defer.remove_last()
+        Deferrable.remove_last()
     end
 end
 

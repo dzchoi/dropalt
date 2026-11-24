@@ -102,11 +102,11 @@ function Solid:on_lamp_inactive(slot_index)
 end
 
 -------- "Finger Tracer"
-FingerTracer = Class(Solid, Timer)
+FingerTracer = Class(Solid)
 
 function FingerTracer:init(restore_ms, ...)
     Solid.init(self, ...)
-    Timer.init(self)
+    self.m_timer = Timer(self, self.on_timeout)
 
     self.m_restore_ms = restore_ms
     -- m_touched_leds[] stores (slot_index, release_ms) pairs for all slots that have
@@ -123,7 +123,7 @@ end
 
 function FingerTracer:on_release(slot_index)
     self.m_touched_leds[slot_index] =
-        self:time_now() or self:start_timer(RGB_UPDATE_PERIOD_MS, true)
+        self.m_timer:time_now() or self.m_timer:start_timer(RGB_UPDATE_PERIOD_MS, true)
     -- Keep the LED turned off.
 end
 
@@ -147,6 +147,6 @@ function FingerTracer:on_timeout(time_now_ms)
 
     -- If m_touched_leds[] is empty, we stop the timer.
     if next(self.m_touched_leds) == nil then
-        self:stop_timer()
+        self.m_timer:stop_timer()
     end
 end

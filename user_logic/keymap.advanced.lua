@@ -11,22 +11,22 @@
 -- A custom Lamp that periodically taps a key while the lamp is active.
 -- Note that each `LampJiggler()` instance is automatically stored in c_lamp_slots[], so
 -- explicit global assignment is unnecessary.
-local LampJiggler = Class(Lamp, Timer)
+local LampJiggler = Class(Lamp)
 
 function LampJiggler:init(lamp_id, slot_index_or_keymap, jiggler_keymap, jiggle_period_ms)
     Lamp.init(self, lamp_id, slot_index_or_keymap)
-    Timer.init(self)
+    self.m_timer = Timer(self, self.on_timeout)
     self.m_jiggler_keymap = Base.to_keymap(jiggler_keymap)
     self.m_jiggle_period_ms = jiggle_period_ms
 end
 
 function LampJiggler:on_lamp_active()
     self:on_timeout()
-    self:start_timer(self.m_jiggle_period_ms, true)
+    self.m_timer:start_timer(self.m_jiggle_period_ms, true)
 end
 
 function LampJiggler:on_lamp_inactive()
-    self:stop_timer()
+    self.m_timer:stop_timer()
 end
 
 function LampJiggler:on_timeout()

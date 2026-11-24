@@ -5,8 +5,8 @@
 --     the keymap.
 --     Note: In this case, the keymap is temporarily extended with a `_lamp` field
 --     referencing this Lamp instance. Once the keymap is assigned to a slot,
---     `Lamp.m_slot_index` must be updated to match the assigned slot index. See
---     `layout()` for an example.
+--     the lamp instance's `m_slot_index` is set by `export.lua` after the completed
+--     keymap layout has been normalized.
 --
 -- Custom behavior can optionally be defined through on_lamp_active/inactive(), which
 -- is invoked when the lamp is turned on or off.
@@ -17,7 +17,7 @@
 Lamp = Class()
 
 Lamp.c_current_lamp_state = 0
-Lamp.c_lamp_slots = {}  -- Lists of slot indices associated with each each lamp ID.
+Lamp.c_lamp_slots = {}  -- Lists of slot indices associated with each lamp ID.
 
 function Lamp:init(lamp_id, slot_index_or_keymap)
     if type(slot_index_or_keymap) == "number" then
