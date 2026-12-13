@@ -15,6 +15,7 @@ for i, keymap in ipairs(Base.c_keymap_table) do
 end
 Base.to_keymap = nil
 
+--[[ Enable this for further Lua memory optimization.
 -- Class constructors and .init() methods aren't needed after loading finishes. Keep
 -- global bindings only for classes with their own static variables (c_* members).
 -- Instance and parent metatables retain the classes and inherited methods they need;
@@ -36,6 +37,7 @@ for name, class in pairs(_ENV) do
     end
 end
 Class = nil
+--]]
 
 
 

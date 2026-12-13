@@ -40,6 +40,6 @@ The Lua-based keymap module can be downloaded independently without reflashing t
 # Navigate to the `dropalt` directory
 $ cd dropalt
 
-# Build and download the Lua bytecode
+# Build and download the Lua ROM image
 $ ./dadownload
 ```

@@ -1,8 +1,10 @@
 #include "assert.h"
+#include "riotboot/slot.h"      // for riotboot_hdr_t, riotboot_slot_get_hdr()
 // #include "tlsf.h"               // for tlsf_destroy()
 
 extern "C" {
 #include "lua_run.h"            // for lua_riot_newstate()
+#include "lrom.h"               // for luaR_Header, luaR_bind()
 #include "lualib.h"             // for luaopen_*()
 }
 
@@ -36,7 +38,7 @@ extern int luaopen_fw(lua_State* L);
 void global_lua_state::init()
 {
     L = lua_riot_newstate(lua_memory, sizeof(lua_memory), _panic);
-    // assert( L != nullptr );
+    assert( L != nullptr );
     global_lua_state L;  // Overrides global_lua_state::L.
 
     // Load some of the standard libraries.
@@ -63,6 +65,7 @@ void global_lua_state::init()
 void global_lua_state::destroy()
 {
     lua_close(L);
+    L = nullptr;
     // Note that it is desirable to destory the TLSF allocator instance associated with
     // lua_memory using tlsf_destroy(tlsf). But it is known that tlsf_create_with_pool()
     // initializes the allocator metadata directly in the provided memory region, and it
@@ -70,15 +73,12 @@ void global_lua_state::destroy()
     // to resetting the allocator.
 }
 
-bool global_lua_state::validate_bytecode(uintptr_t addr)
+bool global_lua_state::bind_rom_image()
 {
-    // Verify that the image is a valid Lua bytecode.
-    constexpr union {
-        char str[5];
-        uint32_t uint32;
-    } signature = { LUA_SIGNATURE };
-
-    return *(uint32_t*)addr == signature.uint32;
+    static_assert( offsetof(luaR_Header, abi) == sizeof(riotboot_hdr_t),
+        "Lua metadata must follow the standard RIOT header" );
+    return luaR_bind(reinterpret_cast<const luaR_Header *>(riotboot_slot_get_hdr(0)),
+                     SLOT0_LEN - RIOTBOOT_HDR_LEN);
 }
 
 }

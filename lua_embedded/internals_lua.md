@@ -63,7 +63,9 @@
 * Following the suggestion from [Lua Technical Note 2](https://www.lua.org/notes/ltn002.html) for optimizing the binary size.
 
 * Excluding parsing modules:  
-  The Lua core is adjusted to exclude the parsing modules (lcode.c, llex.c, lparser.c). Since we do not compile Lua source code at run-time on the keyboard, these modules are not necessary. The keyboard will either store a pre-compiled Lua chunk in flash memory or receive one from the host PC, which has been compiled using `luac` or `daluac`.
+  The Lua core omits the source parser (lcode.c, llex.c, lparser.c). The keyboard stores
+  a Lua ROM image compiled by `daluac` in flash and receives REPL binary chunks from the
+  host-side `dalua` terminal.
 
   Refer to lua_embedded/Makefile.dep to see how `USEMODULE += lua-contrib_noparser` excludes these modules.
 
@@ -115,7 +117,12 @@
 * Lua stack size  
   The default stack limit is one million entries.
 
-* Lua VM instructions are stored in Proto::code[]. They are normally copied into RAM when the chunk is loaded, making the flash memory unused after load time. Instead, Proto::code[] can remain in flash. See `takeRomArray()` in riot/build/pkg/lua/lundump.c.
+* Lua ROM images contain native prototypes and their immutable dependencies.
+  `luaR_bind()` checks the RIOT prefix checksum and the metadata needed to locate the ROM
+  pool before Lua state creation. `luaR_load()` constructs a RAM closure for the ROM root.
+  REPL binary chunks still use `luaU_undump()` and allocate their prototypes in RAM. Both
+  paths share ROM short strings. See [Lua ROM images](internals_lua_rom.md) for the image
+  format, ownership rules, lifecycle, and development workflow.
 
 * Support for "frozen tables" (i.e. tables that live in ROM).
   - https://stackoverflow.com/questions/23236262/lua-opcodes-in-flash-memory

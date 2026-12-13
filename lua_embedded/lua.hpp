@@ -1,4 +1,4 @@
-// Embedded Lua module capable of executing Lua bytecode from NVM and the REPL.
+// Embedded Lua runtime for ROM images and REPL binary chunks.
 
 #pragma once
 
@@ -45,11 +45,14 @@ class global_lua_state {
 public:
     ~global_lua_state();
 
+    // Bind the Lua ROM image in slot 0. Requires no live Lua states.
+    // Return true if the image passes validation and is bound.
+    static bool bind_rom_image();
+
+    // Create the state and load the keymap using the bound image.
     static void init();
 
     static void destroy();
-
-    static bool validate_bytecode(uintptr_t addr);
 
     operator lua_State*() { return L; }
 

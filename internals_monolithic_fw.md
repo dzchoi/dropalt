@@ -2,16 +2,32 @@
 
 ## Overview
 
-- The bootloader and firmware are compiled and linked into a single image; no separate bootloader is used.
-- Supports both DFU mode and normal operation.
-- The firmware image is headerless and omits the first 1 KB slot header typically included in applications targeting Riotboot.
-- The image is flashed to Bank B of the SAMD51’s dual-bank flash memory. A Bank Swap Reset (BKSWRST) is then triggered to exchange Bank A and Bank B, activating and rebooting from the newly flashed image.
-- After flashing a new firmware image, the Lua Keymap module is erased and must be downloaded again.
-- The image size is limited to 112 KB (128 KB minus 16 KB), as each of Bank A and Bank B occupies 128 KB of flash, with 16 KB reserved for SEEPROM. A key advantage of this layout is that SEEPROM contents persist through BKSWRST.
+- The bootloader and firmware are compiled and linked into a single image.
+- The device supports normal operation mode and Device Firmware Upgrade (DFU) mode.
+- The SAMD51 runs firmware from Bank A and writes downloads to Bank B. Each bank is
+  128 KiB, with 16 KiB reserved for SmartEEPROM (SEEPROM). The remaining 112 KiB in
+  Bank B is available for downloads. SEEPROM contents survive a Bank Swap Reset
+  (BKSWRST).
 
 ## `dfu-util` slots
 
-- Only one slot is exposed to `dfu-util`: **slot 0**.
+DFU exposes one download slot, **slot 0**, at the start of Bank B (`0x20000`). Both image
+types use that same flash region and replace any Lua ROM image already there. DFU
+identifies a Lua ROM image by its RIOT signature.
+
+- A **Lua ROM image** is the complete keymap file. It has a 1 KiB RIOT header followed
+  by a payload of native Lua objects. If validation succeeds, the firmware in Bank A
+  loads the new keymap from slot 0 and resumes normal operation without rebooting.
+  See the [Lua ROM image format][rom-image-format].
+- A **firmware image** is headerless and starts at the same slot address. BKSWRST
+  swaps the banks and reboots into the new firmware, now mapped to Bank A. Slot 0
+  stays at `0x20000`, so it now points to the former Bank A. Download the Lua ROM image
+  again after the swap.
+- An upload from slot 0 retrieves logs from backup RAM regardless of the image in Bank B.
+
+[rom-image-format]: lua_embedded/internals_lua_rom.md#header-fields-and-target-abi
+
+- Use `dfu-util -l` to list the slot.
   ```
   $ dfu-util -l
   dfu-util 0.9
@@ -24,14 +40,12 @@
   Found DFU: [04d8:eed3] ver=0093, devnum=17, cfg=1, intf=2, path="3-4.2", alt=0, name="RIOT-OS Slot 0", serial="09HMMKAG040334"
   ```
 
-  - If a **headerless image** is flashed, it is treated as new firmware. A BKSWRST is performed to reboot into the new image.
-  - If a **headered image** is flashed, it is treated as Lua bytecode. The system continues in normal mode without rebooting.
-  - Uploading from slot 0 is supported and retrieves logs stored in backup RAM, regardless of the image type present in Bank B.
-
 ## DFU Mode vs Normal Mode
 
 - The `usb_thread` runs CDC + DFU (not DFU Runtime) + HID stacks concurrently, allowing `DFU_DNLOAD` and `DFU_UPLOAD` requests to be handled immediately without rebooting.
-- Unlike `DFU_UPLOAD`, `DFU_DNLOAD` requires stopping the current Lua Keymap execution and Lua REPL, since the new image is flashed into Bank B, where the Keymap module resides. As a result, both the `matrix_thread` and Lua runtime are stopped until flashing completes and BKSWRST reboots the device into the new image.
+- Before erasing slot 0, the device disables matrix key handling and shuts down the Lua
+  runtime. This applies to both image types because Lua can still reference the keymap
+  stored there.
 - The `usb_thread` keeps the DFU USB stack active at all times. During a `DFU_DNLOAD` operation, this state is referred to as dedicated DFU mode (or simply **DFU mode**), while the regular operating state is referred to as **normal mode**.
   - Example: calling `fw.dfu_mode()` transitions the device into dedicated DFU mode.
 - At startup, the system determines whether to enter DFU mode (e.g., due to a hard fault) or normal mode (e.g., after a power-on or system reset).
@@ -47,34 +61,35 @@
 
 ## DFU_DNLOAD Workflow
 
-- Upon receiving the first `DFU_DNLOAD` request (during the Setup stage):
-  - The `usb_thread` signals the `matrix_thread` to disable key event handling.
-  - It instructs the `main_thread` to enter DFU mode (`FLAG_MODE_TOGGLE`).
-  - The `usb_thread` transitions to the `DFU_DL_BUSY` state and immediately flashes the first payload (block number 0).
-- Both headerless images (firmware) and headered images (Lua bytecode) are supported.
-- The first payload is written directly to Bank B. This is safe because:
-  - Firmware images do not affect the currently running code on Bank A and will boot after manifestation.
-  - Lua bytecode payloads begin with a 1 KB slot header (mostly zeros), allowing Lua to reload and continue running.
-  - Therefore, a `wTransferSize` of up to 1 KB is supported.
-- After flashing the first payload:
-  - The `usb_thread` waits for the `main_thread` to enter DFU mode.
-  - It then transitions to the `DFU_DL_IDLE` state.
-- The `main_thread`:
-  - Turns off LEDs.
-  - Destroys the Lua runtime environment.
-  - Waits for the `matrix_thread` to become idle before entering DFU mode.
-  - Ignores all key events until `FLAG_MODE_TOGGLE` is received.
-- For subsequent `DFU_DNLOAD` requests (block number ≥ 1):
-  - The `usb_thread` flashes each payload immediately.
-  - Transitions to `DFU_DL_IDLE` after each transfer.
-- After the final `DFU_DNLOAD` request (`wLength = 0`):
-  - The `usb_thread` signals the `matrix_thread` to re-enable key event handling.
-  - Behavior depends on image type:
-    - **Firmware image (headerless):**
-      - The `usb_thread` waits for a `DFU_DETACH` request to trigger BKSWRST.
-      - The `main_thread` remains in DFU mode, awaiting a key event (e.g., ESC key) to manually trigger BKSWRST.
-    - **Lua bytecode (headered):**
-      - The `usb_thread` signals `FLAG_MODE_TOGGLE` to the `main_thread`, allowing it to exit DFU mode and return to normal operation.
+- The first `DFU_DNLOAD` Setup stage disables matrix key handling and requests DFU mode.
+  Its Data stage buffers the complete first transfer (up to the advertised 512 bytes)
+  without initializing the flash writer.
+- `DFU_GETSTATUS` keeps the host in `DFU_DL_BUSY` until `main_thread` has left normal
+  mode and destroyed the Lua state. Only then does it initialize the flash writer, erase
+  the first block, and commit the buffered transfer. For a Lua ROM image, it first
+  requires a complete 16-byte RIOT prefix and checks that the declared payload size
+  (`start_addr`) fits in `SLOT0_LEN - RIOTBOOT_HDR_LEN`. A rejected prefix leaves flash
+  untouched. Headerless firmware bypasses this size check.
+- The first transfer of a Lua ROM image contains bytes from the 1 KiB header.
+  Initializing the flash writer erases the entire first 8 KiB block, which also holds the
+  first 7 KiB of payload space. Lua may still reference objects there, so both Lua ROM
+  and headerless firmware downloads wait for Lua to shut down before erasing the block.
+- Subsequent transfers are streamed to flash and transition to `DFU_DL_IDLE` when
+  complete. Uploads and downloads use exclusive DFU states and share the same transfer
+  buffer. Requests exceeding the advertised transfer size are rejected. Both download
+  types check each chunk against `SLOT0_LEN - writer.offset` before writing, preventing
+  a cumulative download from overflowing the flash (overlapping into SmartEEPROM). The
+  writer offset includes the ROM signature skipped during streaming.
+- `main_thread` handles Escape in DFU mode as a system reset. On a request for normal
+  mode, it validates and binds the ROM pool through `luaR_bind()`. It enters normal mode only after successful binding and before creating a Lua state.
+- The final `DFU_DNLOAD` request (`wLength = 0`) flushes the received bytes. For a Lua ROM
+  download, the flash writer then writes the RIOT signature and the `usb_thread` signals
+  the main thread to bind the image and return to normal mode. The host is responsible for
+  sending the complete ROM image and allowing the main thread to process the signal before
+  starting another download.
+- When the host polls for completion, the `usb_thread` re-enables matrix key handling and
+  reports `DFU_IDLE`. After a headerless firmware download, the main thread remains in DFU
+  mode. The host can send `DFU_DETACH` to trigger BKSWRST, and Escape triggers a system reset.
 
 ## Logging
 

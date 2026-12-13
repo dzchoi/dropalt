@@ -11,7 +11,7 @@ static void NVMCTRL_CMD(uint16_t cmd)
     // _write_page() / _erase_page() in sam0_common/periph/flashpage.c. Without this,
     // subsequent writes to NVMCTRL->CTRLB are silently dropped (since the PAC IRQ is
     // disabled), causing an infinite loop on INTFLAG.DONE. This issue typically occurs
-    // when a DFU_DNLOAD of Lua bytecode completes without a reset.
+    // when DFU_DNLOAD of a Lua ROM image completes without a reset.
     PAC->WRCTRL.reg = (PAC_WRCTRL_KEY_CLR | ID_NVMCTRL);
 
     while ( !NVMCTRL->STATUS.bit.READY ) {}

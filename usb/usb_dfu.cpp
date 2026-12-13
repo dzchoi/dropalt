@@ -30,8 +30,12 @@ static void _init(usbus_t* usbus, usbus_handler_t* handler);
 // Represents wTransferSize: the maximum number of bytes the device can accept per
 // Control transfer. This value directly impacts download and upload speeds. Any positive
 // number is valid. It is also used for allocating the text buffer for expanding binary
-// log records (static char upload_buffer[DEFAULT_XFER_SIZE] in dfu_upload_handler()).
+// log records in dfu_upload_handler().
 #define DEFAULT_XFER_SIZE 512
+
+// Upload and download share the buffer and its valid byte count.
+static uint8_t transfer_buffer[DEFAULT_XFER_SIZE];
+static size_t transfer_size;
 
 
 
@@ -84,8 +88,9 @@ void usbus_dfu_init(usbus_t* usbus, usbus_dfu_device_t* dfu)
     dfu->handler_ctrl.driver = &dfu_driver;
     dfu->mode = USB_DFU_PROTOCOL_DFU_MODE;
     dfu->dfu_state = USB_DFU_STATE_DFU_IDLE;
-    dfu->selected_slot = -1;   // undetermined
-    dfu->skip_signature = -1;  // undetermined
+    dfu->selected_slot = 0;  // slot 0 by default
+    // -1 for undetermined format, 0 for headerless firmware, 1 for Lua ROM image
+    dfu->skip_signature = -1;
 
     usbus_register_event_handler(usbus, (usbus_handler_t*)dfu);
 }
@@ -166,12 +171,14 @@ static int dfu_dnload_handler(usbus_t* usbus, usbus_dfu_device_t* dfu, usb_setup
     // If the host indicates the end of the download, we finalize the flash and
     // transition to DFU_MANIFEST_SYNC.
     if ( pkt->length == 0 ) {
+        if ( dfu->dfu_state != USB_DFU_STATE_DFU_DL_IDLE )
+            return -1;
         riotboot_flashwrite_flush(&dfu->writer);
+
         // skip_signature should be either 0 or 1 here.
         if ( dfu->skip_signature ) {
             riotboot_flashwrite_finish(&dfu->writer);
-            // Let main_thread enter the normal mode, if the downloaded image
-            // has a slot header (i.e. a Lua bytecode image).
+            // The main_thread can now bind the ROM image and return to normal mode.
             main_thread::signal_mode_toggle();
         }
 
@@ -180,9 +187,12 @@ static int dfu_dnload_handler(usbus_t* usbus, usbus_dfu_device_t* dfu, usb_setup
         return 1;
     }
 
+    if ( pkt->length > sizeof(transfer_buffer) )
+        return -1;
+
     switch ( dfu->dfu_state ) {
-    // When receiving the request at Setup stage we transition the state from DFU_IDLE/
-    // DFU_DL_IDLE to DFU_DL_BUSY/DFU_DL_SYNC. No data packet has been received yet.
+    // At the Setup stage, the first transfer moves DFU_IDLE -> DFU_DL_BUSY. Each
+    // subsequent transfer moves DFU_DL_IDLE -> DFU_DL_SYNC.
 
         case USB_DFU_STATE_DFU_IDLE:
             LOG_DEBUG("DFU: DFU_DNLOAD start");
@@ -190,6 +200,7 @@ static int dfu_dnload_handler(usbus_t* usbus, usbus_dfu_device_t* dfu, usb_setup
             matrix_thread::disable();
             if ( !main_thread::is_dfu_mode() )
                 main_thread::signal_mode_toggle();
+            transfer_size = 0;
             dfu->skip_signature = -1;
             dfu->dfu_state = USB_DFU_STATE_DFU_DL_BUSY;
             break;
@@ -198,46 +209,33 @@ static int dfu_dnload_handler(usbus_t* usbus, usbus_dfu_device_t* dfu, usb_setup
             dfu->dfu_state = USB_DFU_STATE_DFU_DL_SYNC;
             break;
 
-    // During the Data stage, we process each 64-byte packet of DFU download data from
-    // the host.
+    // During the Data stage, buffer the first transfer and stream later transfers.
 
         case USB_DFU_STATE_DFU_DL_SYNC:
         case USB_DFU_STATE_DFU_DL_BUSY: {
             size_t data_size = 0;
             const uint8_t* data = usbus_control_get_out_data(usbus, &data_size);
 
-            // If skip_signature is not determined, it means we are at the very first
-            // 64-byte packet of the first DFU_DNLOAD request.
-            if ( unlikely(dfu->skip_signature == -1) ) {
-                // Avoid underflow condition
-                if ( data_size < RIOTBOOT_FLASHWRITE_SKIPLEN )
-                    goto error;
-
-                // Determine skip_signature by checking if the packet starts with a slot
-                // header.
-                dfu->skip_signature = (*(uint32_t*)(void*)data == RIOTBOOT_MAGIC);
-                if ( dfu->skip_signature ) {
-                    // Skip writing the magic number ("RIOT") in the slot header.
-                    riotboot_flashwrite_init(&dfu->writer, dfu->selected_slot);
-                    data_size -= RIOTBOOT_FLASHWRITE_SKIPLEN;
-                    data += RIOTBOOT_FLASHWRITE_SKIPLEN;
-                }
-                else {
-                    // Headerless firmware image.
-                    riotboot_flashwrite_init_raw(
-                        &dfu->writer, dfu->selected_slot, 0);
+            // For the first transfer, we buffer the data in transfer_buffer. Then
+            // dfu_getstatus_handler() writes it to flash once main_thread has shut down
+            // Lua and entered DFU mode. Later transfers are immediately written to flash.
+            if ( dfu->dfu_state == USB_DFU_STATE_DFU_DL_BUSY ) {
+                if ( likely(data_size <= sizeof(transfer_buffer) - transfer_size) ) {
+                    __builtin_memcpy(transfer_buffer + transfer_size, data, data_size);
+                    transfer_size += data_size;
+                    break;
                 }
             }
-
-            int success = riotboot_flashwrite_putbytes(
-                &dfu->writer, data, data_size, true);
-            if ( success == 0 )
-                break;
+            else {
+                if ( likely(data_size <= SLOT0_LEN - dfu->writer.offset) ) {
+                    riotboot_flashwrite_putbytes(&dfu->writer, data, data_size, true);
+                    break;
+                }
+            }
         }
-        // Intentional fall-through
+        [[fallthrough]];
 
         default:
-        error:
             // Error occurred, stall the current transfer.
             dfu->dfu_state = USB_DFU_STATE_DFU_ERROR;
             return -1;
@@ -251,7 +249,9 @@ static int dfu_upload_handler(usbus_t* usbus, usbus_dfu_device_t* dfu, usb_setup
     static size_t read_offset;
     static int last_block;
     static reader_state_t reader;
-    static char upload_buffer[DEFAULT_XFER_SIZE];
+    if (dfu->dfu_state != USB_DFU_STATE_DFU_IDLE
+      && dfu->dfu_state != USB_DFU_STATE_DFU_UP_IDLE)
+        return -1;
 
     // Initialization when transitioning from DFU_IDLE to DFU_UP_IDLE.
     if ( dfu->dfu_state == USB_DFU_STATE_DFU_IDLE ) {
@@ -262,22 +262,20 @@ static int dfu_upload_handler(usbus_t* usbus, usbus_dfu_device_t* dfu, usb_setup
         last_block = -1;
     }
 
-    static size_t data_size;
-
     // Initialization during each Setup stage. Subsequent calls during the Data stage
     // will have the same block number (pkt->value).
     if ( last_block != pkt->value ) {
         last_block = pkt->value;
         // Note that pkt->length is the total data size requested from the host in a
         // transfer. It will be usually the same as wTransferSize.
-        data_size = log_reader_read(&reader, upload_buffer,
-            std::min<size_t>(pkt->length, sizeof(upload_buffer)));
+        transfer_size = log_reader_read(&reader, (char *)transfer_buffer,
+            std::min<size_t>(pkt->length, sizeof(transfer_buffer)));
     }
 
     // Note that usbus_control_slicer_put_bytes() must be called with the same buffer and
     // buffer size throughout the transfer (Setup stage and Data stage).
     size_t packet_size = usbus_control_slicer_put_bytes(
-        usbus, reinterpret_cast<const uint8_t*>(upload_buffer), data_size);
+        usbus, transfer_buffer, transfer_size);
     // If the last packet's size is a multiple of the endpoint (EP) size, packet_size can
     // be 0 subsequently.
     read_offset += packet_size;
@@ -293,8 +291,10 @@ static int dfu_upload_handler(usbus_t* usbus, usbus_dfu_device_t* dfu, usb_setup
 
 static int dfu_clrstatus_handler(usbus_t*, usbus_dfu_device_t* dfu, usb_setup_t*)
 {
-    if ( dfu->dfu_state == USB_DFU_STATE_DFU_ERROR )
+    if ( dfu->dfu_state == USB_DFU_STATE_DFU_ERROR ) {
+        matrix_thread::enable();
         dfu->dfu_state = USB_DFU_STATE_DFU_IDLE;
+    }
     // else
     //     LOG_ERROR("CLRSTATUS: unhandled case");
 
@@ -311,17 +311,49 @@ static int dfu_abort_handler(usbus_t*, usbus_dfu_device_t* dfu, usb_setup_t*)
 static int dfu_getstatus_handler(usbus_t* usbus, usbus_dfu_device_t* dfu, usb_setup_t*)
 {
     switch ( dfu->dfu_state ) {
-        case USB_DFU_STATE_DFU_DL_BUSY:
-            // Keep the host waiting until main_thread enters DFU mode.
+        case USB_DFU_STATE_DFU_DL_BUSY: {
+            // Only the first download transfer enters DFU_DL_BUSY here. Wait for Lua to
+            // release its references to the previous ROM image before erasing the
+            // first flash block.
             if ( !main_thread::is_dfu_mode() ) {
                 LOG_DEBUG("DFU: Waiting for entering DFU mode");
                 break;
             }
-            // Intentional fall-through
+            if ( unlikely(transfer_size < RIOTBOOT_FLASHWRITE_SKIPLEN) )
+                goto error;
+
+            riotboot_hdr_t header;
+            __builtin_memcpy(
+                &header, transfer_buffer, std::min(transfer_size, sizeof(header)));
+            // Determine skip_signature from the RIOT magic in the first buffered
+            // transfer.
+            dfu->skip_signature = (header.magic_number == RIOTBOOT_MAGIC);
+            size_t skip = 0;
+            if ( dfu->skip_signature ) {
+                // ROM start_addr stores payload size. Validate it before erasing flash.
+                if ( transfer_size < sizeof(header)
+                  || header.start_addr > SLOT0_LEN - RIOTBOOT_HDR_LEN )
+                    goto error;
+                // Skip RIOT magic so the slot stays invalid until finalization.
+                riotboot_flashwrite_init(&dfu->writer, dfu->selected_slot);
+                skip = RIOTBOOT_FLASHWRITE_SKIPLEN;
+            }
+            else {
+                // Headerless firmware is written from offset zero.
+                riotboot_flashwrite_init_raw(&dfu->writer, dfu->selected_slot, 0);
+            }
+
+            // The writer offset includes the skipped signature in ROM downloads.
+            const size_t size = transfer_size - skip;
+            if ( unlikely(size > SLOT0_LEN - dfu->writer.offset) )
+                goto error;
+
+            riotboot_flashwrite_putbytes(&dfu->writer, transfer_buffer + skip, size, true);
+        }
+        [[fallthrough]];
 
         case USB_DFU_STATE_DFU_DL_SYNC:
-            // Flashing of a block is complete, since packets are written as they are
-            // received.
+            // The first transfer was handled above. Later transfers are now streamed.
             dfu->dfu_state = USB_DFU_STATE_DFU_DL_IDLE;
             break;
 
@@ -332,6 +364,8 @@ static int dfu_getstatus_handler(usbus_t* usbus, usbus_dfu_device_t* dfu, usb_se
             dfu->dfu_state = USB_DFU_STATE_DFU_IDLE;
             break;
 
+        error:
+            dfu->dfu_state = USB_DFU_STATE_DFU_ERROR;
         default:
             break;
     }
@@ -387,6 +421,8 @@ static int _control_handler(usbus_t* usbus, usbus_handler_t* handler,
     // Process Standard requests.
     else {
         if ( setup->request == USB_SETUP_REQ_SET_INTERFACE ) {
+            if ( setup->value >= NUM_SLOTS )
+                return -1;
             LOG_DEBUG("DFU: Select alt interface %d", setup->value);
             dfu->selected_slot = setup->value;
             return 1;

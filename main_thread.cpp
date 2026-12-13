@@ -170,11 +170,11 @@ NORETURN void* main_thread::_thread_entry(void*)
         // Stay in DFU mode if bootmagic number is set.
         !forced_dfu &&
         // Stay in DFU mode if the reset cause is not system or power-on; in case of
-        // RSTC_RCAUSE_NVM, we stay in DFU mode because the opposite bank does not have
-        // a valid Lua bytecode yet.
+        // RSTC_RCAUSE_NVM, we stay in DFU mode because the opposite bank does not have a
+        // valid Lua ROM image yet.
         (RSTC->RCAUSE.reg & (RSTC_RCAUSE_SYST | RSTC_RCAUSE_POR)) != 0 &&
-        // Also stay in DFU mode if no valid Lua bytecode is found.
-        lua::global_lua_state::validate_bytecode(SLOT0_OFFSET + RIOTBOOT_HDR_LEN)
+        // Validate and bind the image before selecting normal mode.
+        lua::global_lua_state::bind_rom_image()
         ? &normal_mode : &dfu_mode;
 
     if ( IS_USED(MODULE_AUTO_INIT) )
@@ -205,7 +205,7 @@ NORETURN void* main_thread::_thread_entry(void*)
 
 // 🚨 Note: This function acts as the bootloader. Modify DFU mode code with caution, as
 // DFU mode serves as a failsafe for handling hard faults and flashing both firmware and
-// Lua bytecode.
+// Lua ROM images.
 void* main_thread::dfu_mode(void*)
 {
     LOG_INFO("Main: Welcome to DFU mode");
@@ -254,7 +254,7 @@ void* main_thread::dfu_mode(void*)
                 break;
 
             case FLAG_MODE_TOGGLE:
-                exit = true;
+                exit = lua::global_lua_state::bind_rom_image();
                 break;
         }
     }

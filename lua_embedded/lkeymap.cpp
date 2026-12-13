@@ -1,51 +1,22 @@
 #include "assert.h"
-#include "compiler_hints.h"     // for unlikely()
 #include "log.h"
-#include "riotboot/slot.h"      // for riotboot_slot_get_hdr(), ...
 
 #include "lkeymap.hpp"
 #include "lua.hpp"
+
+extern "C" {
+#include "lrom.h"               // for luaR_load()
+}
 
 
 
 namespace lua {
 
-static const char* _reader(lua_State*, void* arg, size_t* psize)
-{
-    bool& done = *(bool*)arg;
-    if ( unlikely(done) )
-        return nullptr;
-
-    // We return the data all at once.
-    done = true;
-
-    // Note that SLOT*_LEN, SLOT*_OFFSET and RIOTBOOT_HDR_LEN are given from Makefiles.
-    // See riot/sys/riotboot/Makefile.include and board-dropalt/Makefile.include.
-    constexpr unsigned SLOT0 = 0;
-
-    // Verify that the slot 0 contains a header and it contains a valid Lua bytecode.
-    constexpr uintptr_t addr = SLOT0_OFFSET + RIOTBOOT_HDR_LEN;
-    assert( riotboot_slot_validate(SLOT0) == 0
-        && global_lua_state::validate_bytecode(addr) );
-
-    // We interpret header->start_addr as the bytecode size.
-    *psize = riotboot_slot_get_hdr(SLOT0)->start_addr;
-    // Or we could return the entire contents in slot 0 for reading. Lua will extract
-    // only the compiled code portion.
-    // *psize = SLOT0_LEN - RIOTBOOT_HDR_LEN;
-    assert( *psize > 0 && *psize <= SLOT0_LEN - RIOTBOOT_HDR_LEN );
-
-    return (const char*)addr;
-}
-
 void load_keymap()
 {
     global_lua_state L;
 
-    bool done = false;
-    // We pass a null chunkname argument to lua_load(). In this case, Lua will assign
-    // the default value "=(load)" to the chunkname.
-    status_t status = lua_load(L, _reader, &done, nullptr, "b");
+    status_t status = luaR_load(L);
     if ( status != LUA_OK )
         lua_error(L);  // Trigger _panic(L) with the error message.
     // ( -- chunk )
@@ -70,7 +41,7 @@ void load_keymap()
     assert( lua_istable(L, -1) );
     // ( -- module-table )
 
-    // Store the Lua keymap driver in the registry under the key `&hadle_key_event`.
+    // Store the key-event handler in the registry under `&handle_key_event`.
     lua_pushlightuserdata(L, (void*)&handle_key_event);
     int type = lua_rawgeti(L, -2, 1);  // Retrieve the first entry in the table.
     assert( type == LUA_TFUNCTION );
@@ -78,7 +49,7 @@ void load_keymap()
     lua_settable(L, LUA_REGISTRYINDEX);
     // ( -- module-table )
 
-    // Store the Lua lamp driver in the registry under the key `&handle_lamp_state`.
+    // Store the lamp-state handler in the registry under `&handle_lamp_state`.
     lua_pushlightuserdata(L, (void*)&handle_lamp_state);
     type = lua_rawgeti(L, -2, 2);  // Retrieve the second entry in the table.
     assert( type == LUA_TFUNCTION );
