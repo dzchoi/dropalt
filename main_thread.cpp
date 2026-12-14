@@ -1,3 +1,5 @@
+#include <cstdio>               // for std::setvbuf(), stdout
+
 #include "assert.h"
 #include "auto_init.h"          // for auto_init()
 #include "board.h"              // for _sheap, _eheap, system_reset()
@@ -162,6 +164,9 @@ NORETURN void* main_thread::_thread_entry(void*)
         :
         : [estack] "r" (&_estack)
     );
+
+    // Avoid a heap allocation for the Newlib stdout buffer before any stream writes.
+    (void)std::setvbuf(stdout, nullptr, _IONBF, 0);
 
     bool forced_dfu = has_bootmagic_number();
 
